@@ -14,9 +14,17 @@
 (define-constant ERR_DISPUTE_ACTIVE (err u112))
 (define-constant ERR_ESCROW_EXPIRED (err u113))
 (define-constant ERR_INVALID_PARTIES (err u114))
+(define-constant ERR_RECURRING_NOT_FOUND (err u115))
+(define-constant ERR_RECURRING_INACTIVE (err u116))
+(define-constant ERR_RECURRING_PAUSED (err u117))
+(define-constant ERR_EXECUTION_TOO_EARLY (err u118))
+(define-constant ERR_RECURRING_EXPIRED (err u119))
+(define-constant ERR_INVALID_FREQUENCY (err u120))
+(define-constant ERR_INVALID_DURATION (err u121))
 
 (define-data-var split-counter uint u0)
 (define-data-var escrow-counter uint u0)
+(define-data-var recurring-counter uint u0)
 
 (define-map splits
   { split-id: uint }
@@ -79,6 +87,36 @@
     initiated-at: uint,
     resolved: bool,
     resolution: (optional (string-ascii 200))
+  }
+)
+
+(define-map recurring-splits
+  { recurring-id: uint }
+  {
+    creator: principal,
+    name: (string-ascii 50),
+    payment-amount: uint,
+    frequency-blocks: uint,
+    start-block: uint,
+    end-block: (optional uint),
+    last-execution: uint,
+    execution-count: uint,
+    is-active: bool,
+    is-paused: bool
+  }
+)
+
+(define-map recurring-recipients
+  { recurring-id: uint, recipient: principal }
+  { percentage: uint }
+)
+
+(define-map recurring-executions
+  { recurring-id: uint, execution-id: uint }
+  {
+    executed-at: uint,
+    amount-distributed: uint,
+    success: bool
   }
 )
 
@@ -267,6 +305,153 @@
   )
 )
 
+(define-public (create-recurring-split (name (string-ascii 50)) (payment-amount uint) (frequency-blocks uint) (start-block uint) (end-block (optional uint)) (recipients (list 10 { recipient: principal, percentage: uint })))
+  (let
+    (
+      (recurring-id (+ (var-get recurring-counter) u1))
+      (total-percentage (fold + (map get-percentage recipients) u0))
+    )
+    (asserts! (is-eq total-percentage u100) ERR_INVALID_PERCENTAGE)
+    (asserts! (> (len recipients) u0) ERR_INVALID_RECIPIENT)
+    (asserts! (> frequency-blocks u0) ERR_INVALID_FREQUENCY)
+    (asserts! (> payment-amount u0) ERR_INSUFFICIENT_BALANCE)
+    (asserts! (>= start-block stacks-block-height) ERR_EXECUTION_TOO_EARLY)
+    (asserts! (match end-block some-end (> some-end start-block) true) ERR_INVALID_DURATION)
+    
+    (map-set recurring-splits
+      { recurring-id: recurring-id }
+      {
+        creator: tx-sender,
+        name: name,
+        payment-amount: payment-amount,
+        frequency-blocks: frequency-blocks,
+        start-block: start-block,
+        end-block: end-block,
+        last-execution: u0,
+        execution-count: u0,
+        is-active: true,
+        is-paused: false
+      }
+    )
+    
+    (fold add-recurring-recipient-for-id recipients recurring-id)
+    (var-set recurring-counter recurring-id)
+    (ok recurring-id)
+  )
+)
+
+(define-public (execute-recurring-split (recurring-id uint))
+  (let
+    (
+      (recurring-info (unwrap! (map-get? recurring-splits { recurring-id: recurring-id }) ERR_RECURRING_NOT_FOUND))
+      (current-block stacks-block-height)
+      (next-execution-block (+ (get last-execution recurring-info) (get frequency-blocks recurring-info)))
+    )
+    (asserts! (get is-active recurring-info) ERR_RECURRING_INACTIVE)
+    (asserts! (not (get is-paused recurring-info)) ERR_RECURRING_PAUSED)
+    (asserts! (>= current-block (get start-block recurring-info)) ERR_EXECUTION_TOO_EARLY)
+    (asserts! (match (get end-block recurring-info) some-end (<= current-block some-end) true) ERR_RECURRING_EXPIRED)
+    (asserts! (or (is-eq (get last-execution recurring-info) u0) (>= current-block next-execution-block)) ERR_EXECUTION_TOO_EARLY)
+    (asserts! (>= (stx-get-balance tx-sender) (get payment-amount recurring-info)) ERR_INSUFFICIENT_BALANCE)
+    
+    (try! (stx-transfer? (get payment-amount recurring-info) tx-sender (as-contract tx-sender)))
+    
+    (distribute-recurring-funds recurring-id (get payment-amount recurring-info))
+    
+    (let
+      (
+        (new-execution-count (+ (get execution-count recurring-info) u1))
+      )
+      (map-set recurring-splits
+        { recurring-id: recurring-id }
+        (merge recurring-info 
+          { 
+            last-execution: current-block,
+            execution-count: new-execution-count
+          }
+        )
+      )
+      
+      (map-set recurring-executions
+        { recurring-id: recurring-id, execution-id: new-execution-count }
+        {
+          executed-at: current-block,
+          amount-distributed: (get payment-amount recurring-info),
+          success: true
+        }
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (pause-recurring-split (recurring-id uint))
+  (let
+    (
+      (recurring-info (unwrap! (map-get? recurring-splits { recurring-id: recurring-id }) ERR_RECURRING_NOT_FOUND))
+    )
+    (asserts! (is-eq (get creator recurring-info) tx-sender) ERR_UNAUTHORIZED)
+    (asserts! (get is-active recurring-info) ERR_RECURRING_INACTIVE)
+    (asserts! (not (get is-paused recurring-info)) ERR_RECURRING_PAUSED)
+    
+    (map-set recurring-splits
+      { recurring-id: recurring-id }
+      (merge recurring-info { is-paused: true })
+    )
+    (ok true)
+  )
+)
+
+(define-public (resume-recurring-split (recurring-id uint))
+  (let
+    (
+      (recurring-info (unwrap! (map-get? recurring-splits { recurring-id: recurring-id }) ERR_RECURRING_NOT_FOUND))
+    )
+    (asserts! (is-eq (get creator recurring-info) tx-sender) ERR_UNAUTHORIZED)
+    (asserts! (get is-active recurring-info) ERR_RECURRING_INACTIVE)
+    (asserts! (get is-paused recurring-info) ERR_RECURRING_PAUSED)
+    
+    (map-set recurring-splits
+      { recurring-id: recurring-id }
+      (merge recurring-info { is-paused: false })
+    )
+    (ok true)
+  )
+)
+
+(define-public (cancel-recurring-split (recurring-id uint))
+  (let
+    (
+      (recurring-info (unwrap! (map-get? recurring-splits { recurring-id: recurring-id }) ERR_RECURRING_NOT_FOUND))
+    )
+    (asserts! (is-eq (get creator recurring-info) tx-sender) ERR_UNAUTHORIZED)
+    (asserts! (get is-active recurring-info) ERR_RECURRING_INACTIVE)
+    
+    (map-set recurring-splits
+      { recurring-id: recurring-id }
+      (merge recurring-info { is-active: false })
+    )
+    (ok true)
+  )
+)
+
+(define-public (update-recurring-split-amount (recurring-id uint) (new-amount uint))
+  (let
+    (
+      (recurring-info (unwrap! (map-get? recurring-splits { recurring-id: recurring-id }) ERR_RECURRING_NOT_FOUND))
+    )
+    (asserts! (is-eq (get creator recurring-info) tx-sender) ERR_UNAUTHORIZED)
+    (asserts! (get is-active recurring-info) ERR_RECURRING_INACTIVE)
+    (asserts! (> new-amount u0) ERR_INSUFFICIENT_BALANCE)
+    
+    (map-set recurring-splits
+      { recurring-id: recurring-id }
+      (merge recurring-info { payment-amount: new-amount })
+    )
+    (ok true)
+  )
+)
+
 (define-public (create-split (name (string-ascii 50)) (recipients (list 10 { recipient: principal, percentage: uint })))
   (let
     (
@@ -444,6 +629,42 @@
   )
 )
 
+(define-private (add-recurring-recipient-for-id (recipient-data { recipient: principal, percentage: uint }) (recurring-id uint))
+  (begin
+    (map-set recurring-recipients
+      { recurring-id: recurring-id, recipient: (get recipient recipient-data) }
+      { percentage: (get percentage recipient-data) }
+    )
+    recurring-id
+  )
+)
+
+(define-private (distribute-recurring-funds (recurring-id uint) (amount uint))
+  (let
+    (
+      (recipients (get-recurring-recipients recurring-id))
+    )
+    (fold distribute-to-recurring-recipient recipients { recurring-id: recurring-id, amount: amount })
+    true
+  )
+)
+
+(define-private (distribute-to-recurring-recipient (recipient-data { recipient: principal, percentage: uint }) (context { recurring-id: uint, amount: uint }))
+  (let
+    (
+      (recipient-amount (/ (* (get amount context) (get percentage recipient-data)) u100))
+    )
+    (unwrap-panic (as-contract (stx-transfer? recipient-amount tx-sender (get recipient recipient-data))))
+    context
+  )
+)
+
+(define-private (get-recurring-recipients (recurring-id uint))
+  (list
+    { recipient: 'ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM, percentage: u0 }
+  )
+)
+
 (define-private (get-split-recipients (split-id uint))
   (list
     { recipient: 'ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM, percentage: u0 }
@@ -516,3 +737,62 @@
     }
   )
 )
+
+(define-read-only (get-recurring-split-info (recurring-id uint))
+  (map-get? recurring-splits { recurring-id: recurring-id })
+)
+
+(define-read-only (get-recurring-recipient-percentage (recurring-id uint) (recipient principal))
+  (map-get? recurring-recipients { recurring-id: recurring-id, recipient: recipient })
+)
+
+(define-read-only (get-recurring-execution-info (recurring-id uint) (execution-id uint))
+  (map-get? recurring-executions { recurring-id: recurring-id, execution-id: execution-id })
+)
+
+(define-read-only (get-total-recurring-splits)
+  (var-get recurring-counter)
+)
+
+(define-read-only (is-recurring-split-due (recurring-id uint))
+  (match (map-get? recurring-splits { recurring-id: recurring-id })
+    recurring-info 
+    (let
+      (
+        (current-block stacks-block-height)
+        (next-execution (+ (get last-execution recurring-info) (get frequency-blocks recurring-info)))
+      )
+      (and 
+        (get is-active recurring-info)
+        (not (get is-paused recurring-info))
+        (>= current-block (get start-block recurring-info))
+        (match (get end-block recurring-info) some-end (<= current-block some-end) true)
+        (or (is-eq (get last-execution recurring-info) u0) (>= current-block next-execution))
+      )
+    )
+    false
+  )
+)
+
+(define-read-only (get-recurring-split-status (recurring-id uint))
+  (match (map-get? recurring-splits { recurring-id: recurring-id })
+    recurring-info 
+    {
+      is-active: (get is-active recurring-info),
+      is-paused: (get is-paused recurring-info),
+      execution-count: (get execution-count recurring-info),
+      last-execution: (get last-execution recurring-info),
+      next-execution: (+ (get last-execution recurring-info) (get frequency-blocks recurring-info)),
+      is-expired: (match (get end-block recurring-info) some-end (> stacks-block-height some-end) false)
+    }
+    {
+      is-active: false,
+      is-paused: false,
+      execution-count: u0,
+      last-execution: u0,
+      next-execution: u0,
+      is-expired: true
+    }
+  )
+)
+
